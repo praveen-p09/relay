@@ -1,6 +1,6 @@
 # Relay: design doc
 
-Status: v0.1 (step 1). Owner: you. Last updated: 2026-12-06.
+Status: v0.3 (push added). Last updated: 2026-12-22.
 
 ## 1. Problem
 
@@ -23,12 +23,12 @@ retries, deduplication, rate limiting and scheduling without building them.
 ### Functional
 
 1. A tenant (an app) authenticates with an API key and sends a notification with one call.
-2. Channels: email and Telegram first. The design leaves room for more.
+2. Channels: Telegram and push (Web Push), then email. The design leaves room for more.
 3. Clients may retry safely: the same `Idempotency-Key` never creates a second notification.
 4. Scheduled sends (`send_at`) and priorities (`critical`, `normal`, `bulk`).
 5. Delivery status per notification is readable through the API.
-6. Fan-out to a topic with many subscribers (step 2).
-7. Per-recipient preferences and quiet hours (step 2).
+6. Fan-out to a topic with many subscribers (later).
+7. Per-recipient preferences and quiet hours (later).
 
 ### Non-functional
 
@@ -36,7 +36,7 @@ retries, deduplication, rate limiting and scheduling without building them.
 | --- | --- |
 | API latency | p99 under 50 ms for `POST /v1/notifications` (it only writes to the database) |
 | Durability | An accepted notification (202) is never lost, even if a process crashes right after |
-| Delivery semantics | At least once to the provider, with deduplication so users see it once |
+| Delivery semantics | At least once. Duplicates are possible only in the small window described in section 6 |
 | Throughput | 1,000 notifications per second at peak on one small VM (to be measured with k6) |
 | Availability | API keeps accepting while providers are down; work queues up and drains later |
 
@@ -56,7 +56,7 @@ Design target: 10 million notifications a day.
 - The log (Redpanda): at 1 KB a message and 1,200 per second, about 1.2 MB/s. One broker
   handles this easily.
 
-These numbers get checked against real k6 results in step 3.
+These numbers get checked against real k6 results in step 4.
 
 ## 4. API
 
@@ -69,10 +69,11 @@ POST /v1/notifications
 Idempotency-Key: 6f1c...   (required, max 255 chars)
 
 {
-  "channel": "telegram",          // "email" | "telegram"
-  "recipient": "123456789",       // email address or Telegram chat id
-  "subject": "Contest in 1 hour", // email only, optional
+  "channel": "telegram",          // "telegram" | "push" | "email"
+  "recipient": "123456789",       // Telegram chat id, email address, or your user id for push
+  "subject": "Contest in 1 hour", // email subject or push title, optional
   "body": "Codeforces Round 1000 starts at 8:05 PM",
+  "parse_mode": "MarkdownV2",     // Telegram only, optional: "MarkdownV2" | "HTML"
   "priority": "normal",           // "critical" | "normal" | "bulk"
   "send_at": "2026-12-07T14:05:00Z", // optional, default now
   "metadata": {"contest_id": 1000}   // optional, echoed back
@@ -97,6 +98,18 @@ Idempotency rules (the same model Stripe uses):
 GET /v1/notifications/{id}   → 200 with status, or 404 if it belongs to another tenant
 ```
 
+`status`, `attempts` and `error_code` tell the client what happened. A permanent failure
+such as `recipient_blocked` is how AlgoAlarm will know to remove a user who blocked the
+bot. Polling is enough to start; a webhook per tenant comes with the migration (step 3).
+
+### Push devices
+
+```
+GET    /v1/push/public-key     → 200 { "public_key": "…" }   (no API key: it is public)
+POST   /v1/devices             { "user_id": "…", "subscription": { …from the browser… } }
+DELETE /v1/devices/{id}        → 204
+```
+
 ### Admin: create a tenant
 
 ```
@@ -112,9 +125,16 @@ tenants        (id uuid pk, name unique, created_at)
 api_keys       (id uuid pk, tenant_id fk, key_prefix, key_hash unique, created_at, revoked_at)
 notifications  (id uuid pk, tenant_id fk, idempotency_key, request_hash,
                 channel, recipient, subject, body, priority, send_at, status,
-                metadata jsonb, created_at, updated_at,
+                metadata jsonb, created_at, updated_at, parse_mode,
+                attempts, next_attempt_at, lease_until, error_code,
+                provider_message_id, sent_at,
                 unique (tenant_id, idempotency_key))
 outbox         (id bigserial pk, topic, msg_key, payload jsonb, created_at, published_at)
+delivery_attempts (notification_id fk, attempt, outcome, error_code, created_at,
+                   pk (notification_id, attempt))
+devices        (id uuid pk, tenant_id fk, user_id, endpoint, p256dh, auth, created_at,
+                unique (tenant_id, endpoint))
+push_receipts  (notification_id fk, device_id, created_at, pk (notification_id, device_id))
 ```
 
 Key decisions:
@@ -132,15 +152,12 @@ Key decisions:
 
 ```
 clients ──> Relay API ──(one transaction)──> Postgres: notifications + outbox
-                                                  │
-                                    outbox publisher (step 2)
-                                                  ▼
-                                   Redpanda topics by priority
-                                                  ▼
-                       channel workers (consumer group) ──> Resend / Telegram
-                              │            │
-                         Redis rate   delivery_attempts,
-                         limits       retries, dead-letter topic
+                                              │      ▲
+                             outbox publisher │      │ dispatcher: scheduled sends,
+                                              ▼      │ due retries, lost workers
+                                   Kafka topics by priority
+                                              ▼
+                                      delivery workers ──> Telegram, Web Push
 ```
 
 ### Why a transactional outbox
@@ -153,29 +170,86 @@ then reports as failed. This is the dual-write problem.
 Relay writes the notification **and** an outbox row in the same Postgres transaction. A
 separate publisher reads unpublished outbox rows, publishes them to Redpanda and marks
 them published. If it crashes in between, it publishes again on restart, which is safe
-because workers deduplicate by notification id. Result: nothing accepted is ever lost,
-and duplicates are handled downstream.
+because a worker must claim a notification in Postgres before sending it.
 
-### Why scheduling does not live in the web process
+### Scheduling and retries
 
-Scheduled work tied to request traffic stops when the process sleeps (Render's free
-tier sleeps after 15 minutes idle) and runs twice when there are two instances. Relay's
-scheduler is its own process, with a Redis lease so only one instance acts as leader.
+Kafka cannot hold a message until a given time, so waiting happens in Postgres.
+`next_attempt_at` is set for a future `send_at` and after a temporary failure. When the
+time comes, the dispatcher clears it and writes an outbox row in one transaction. Rows are
+taken with `FOR UPDATE SKIP LOCKED`, so several dispatchers can run and each row is
+queued once.
+
+Retries back off from about 5 seconds up to 5 minutes, with jitter, and respect Telegram's
+`retry_after`. After 6 attempts the notification is `dead_lettered` and an event goes to
+the `notifications.dead` topic. Permanent errors (user blocked the bot, chat not found,
+bad formatting) are `failed` at once.
+
+### Worker crashes and the duplicate window
+
+1. A worker claims a notification with one conditional `UPDATE` (`queued` to `sending`)
+   that also sets a 60-second lease. Only one worker can win, so repeated Kafka messages
+   are harmless.
+2. It sends, saves the result, then commits the Kafka offset.
+3. If it dies, the lease expires and the dispatcher queues the notification again.
+4. The attempt number is a fencing token: a slow worker that lost its lease cannot
+   overwrite the newer result.
+
+**A duplicate is possible** if Telegram accepts a message and the worker dies, or the
+response times out, before the result is saved. Relay cannot tell whether it arrived, so
+it sends again. `tests/test_crash_e2e.py` kills a worker at exactly this moment: all 30
+messages arrive, and the one in flight arrives twice.
+
+### Push: one notification, many devices
+
+The recipient is the app's own user id. The worker sends to all of that user's devices at
+the same time and saves a receipt for each success. If one device fails, the whole
+notification is retried, but devices with a receipt are skipped. When a push service says a
+device is gone (`404` or `410`), its row is deleted.
+
+- **Duplicates:** the payload carries the notification id, and the demo's service worker
+  uses it as the browser's `tag`. A second copy replaces the first instead of showing twice.
+- **Privacy:** content is encrypted for each device, so Google, Mozilla or Apple cannot
+  read it.
+- **SSRF:** clients supply the URL that Relay calls. Only known push services over HTTPS are
+  accepted and redirects are not followed, so it cannot be used to reach internal servers.
+- **What `sent` means:** the push service accepted it. Web Push gives no proof that the
+  device showed it.
+
+The alternative was one row per device. That gives each device its own retry schedule, but
+makes one API call produce many statuses. With at most 20 devices per user, receipts are
+simpler. Fan-out to thousands of users will need separate rows.
+
+### Known limits
+
+- All tenants share one Telegram bot and one push key.
+- A push that reached some devices but ran out of retries for others is `dead_lettered`.
+
+- Order per recipient is best effort: a retried message can arrive after a newer one.
+- Each lane in a worker sends one message at a time. Throughput grows by adding workers,
+  up to 6 per lane (the partition count).
+- There is no proactive rate limiting yet; workers only react to `429`.
+- Published outbox rows are not cleaned up yet.
+- Email is accepted by the API but fails with `channel_not_configured`.
 
 ## 7. Tradeoffs to discuss
 
 | Decision | Alternative | Why this choice |
 | --- | --- | --- |
 | Redpanda (Kafka API) | Redis Streams, RabbitMQ | Partitions, consumer groups and replay are the concepts interviewers ask about; Redis Streams is the fallback if memory is tight |
-| At-least-once plus dedup | Exactly-once | True exactly-once across an external provider is not possible; dedup by notification id gives the same user experience |
+| At-least-once plus claims | Exactly-once | Exactly-once is not possible with a provider that has no idempotency key, and Telegram has none. A rare duplicate reminder is better than a lost one |
+| Retries and schedules in Postgres | Delay topics in Kafka | Kafka cannot delay a message. One indexed column handles both, and waiting work can be queried |
+| `SKIP LOCKED` dispatchers | A leader elected with a Redis lease | Several can run at once, with no failover to get wrong and no extra dependency |
 | Outbox | Publish directly from the API | Removes the dual-write failure at the cost of a little latency before sending |
 | Raw SQL with asyncpg | An ORM | Every query is visible and easy to explain; the schema is small |
+| Web Push first | Firebase with a native app | One open standard covers Android, iPhone and desktop with no app or vendor account. Native apps can be added as another device type |
 | SHA-256 key hashes | bcrypt | Keys are high-entropy random values, so a slow hash adds latency without adding security |
 
 ## 8. Roadmap
 
-1. Step 1 (this doc): API, tenants, API keys, idempotent send, outbox, tests, CI.
-2. Step 1, weekend 2: outbox publisher, workers, retries, dead-letter topic, status updates.
-3. Step 2: scheduling, priorities, rate limits, fan-out, preferences, dashboard.
-4. Step 3: deploy, observability, load tests, failure drills, AlgoAlarm migration.
-5. Step 4: engagement experiment and interview kit.
+1. Step 1 (done): API, idempotency, outbox, publisher, Telegram worker, retries,
+   dead letters, scheduled sends, crash recovery.
+2. Push (done): device registration, Web Push delivery, demo app.
+3. Step 2: per-tenant credentials, deploy, then a CLI (`relay run -- pytest`) and an MCP server with a `notify` tool.
+4. Step 3: per-tenant rate limits, failure webhooks, AlgoAlarm migration.
+5. Step 4: metrics, load tests, failure drills, write-up.

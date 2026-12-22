@@ -1,0 +1,16 @@
+{
+	# Telegram's webhook path contains the bot token, so keep paths out of the logs.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+			}
+		}
+	}
+}
+
+# Caddy gets and renews the HTTPS certificate by itself.
+{$DOMAIN} {
+	reverse_proxy bot:3000
+}

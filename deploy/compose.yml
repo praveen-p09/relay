@@ -1,0 +1,158 @@
+# Production: Relay and AlgoAlarm on one server. Only ports 80 and 443 are public.
+# See docs/deploy.md.
+name: algoalarm
+
+x-defaults: &defaults
+  restart: unless-stopped
+  init: true
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-relay: &relay
+  <<: *defaults
+  build: ..
+  image: relay
+  networks: [relay]
+  environment:
+    DATABASE_URL: postgresql://relay:${POSTGRES_PASSWORD:?}@postgres:5432/relay
+    KAFKA_BOOTSTRAP: redpanda:9092
+    ADMIN_TOKEN: ${ADMIN_TOKEN:?}
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
+
+x-worker: &worker
+  <<: *relay
+  depends_on:
+    api: { condition: service_healthy } # The API applies migrations first.
+    redpanda: { condition: service_healthy }
+
+services:
+  caddy:
+    <<: *defaults
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:?}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data # Certificates.
+    networks: [web]
+
+  bot:
+    <<: *defaults
+    build: ${BOT_DIR:-../../cp-reminder-bot}
+    image: algoalarm-bot
+    environment:
+      PORT: 3000
+      SERVER_URL: https://${DOMAIN:?}
+      SET_WEBHOOK: "true"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
+      SUPABASE_URL: ${SUPABASE_URL:?}
+      SUPABASE_KEY: ${SUPABASE_KEY:?}
+      CLIST_USERNAME: ${CLIST_USERNAME:?}
+      CLIST_API_KEY: ${CLIST_API_KEY:?}
+      RELAY_URL: http://api:8000
+      RELAY_API_KEY: ${RELAY_API_KEY:-}
+    networks: [web, relay]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 5s
+      retries: 12
+
+  api:
+    <<: *relay
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      start_period: 30s
+      retries: 6
+
+  publisher:
+    <<: *worker
+    command: ["python", "-m", "app.workers.publisher"]
+
+  dispatcher:
+    <<: *worker
+    command: ["python", "-m", "app.workers.dispatcher"]
+
+  delivery:
+    <<: *worker
+    command: ["python", "-m", "app.workers.delivery"]
+
+  postgres:
+    <<: *defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: relay
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    networks: [relay]
+    healthcheck:
+      # Over TCP: during first-time setup Postgres answers only on its local socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U relay"]
+      interval: 5s
+      retries: 12
+
+  redpanda:
+    <<: *defaults
+    image: redpandadata/redpanda:v26.3.1
+    # Not `--mode dev-container`: that skips flushing to disk, so a power cut could lose
+    # messages the outbox already counts as published.
+    command:
+      - redpanda start --overprovisioned --smp 1 --memory 1G --reserve-memory 0M --check=false
+      - --node-id 0
+      - --kafka-addr 0.0.0.0:9092
+      - --advertise-kafka-addr redpanda:9092
+    environment:
+      # Lets clients connect without a login. Safe only because no port is published.
+      REDPANDA_PROTECTED_MODE: "false"
+    volumes: [redpanda-data:/var/lib/redpanda/data]
+    networks: [relay]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=redpanda:9092"]
+      interval: 5s
+      retries: 24
+
+  # Writes a dump at start and then daily, and keeps 7 days. Copy them off the server too.
+  backup:
+    <<: *defaults
+    image: postgres:16-alpine
+    environment:
+      PGHOST: postgres
+      PGUSER: relay
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      PGDATABASE: relay
+    volumes: [./backups:/backups]
+    networks: [relay]
+    depends_on:
+      postgres: { condition: service_healthy }
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        while true; do
+          if pg_dump -Fc -f /backups/partial.tmp; then
+            mv /backups/partial.tmp "/backups/relay-$$(date -u +%Y%m%d-%H%M%S).dump"
+            find /backups -name 'relay-*.dump' -mtime +7 -delete
+            echo "backup done"
+            sleep 86400
+          else
+            echo "backup failed, trying again in 5 minutes"
+            sleep 300
+          fi
+        done
+
+networks:
+  web:
+  relay:
+
+volumes:
+  caddy-data:
+  postgres-data:
+  redpanda-data:
