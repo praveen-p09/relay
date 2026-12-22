@@ -1,16 +1,43 @@
 # Local stack: `docker compose up --build`, then open http://localhost:8000/docs
+x-app: &app
+  build: .
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql://relay:relay@postgres:5432/relay
+    REDIS_URL: redis://redis:6379/0
+    KAFKA_BOOTSTRAP: redpanda:9092
+
+x-worker: &worker
+  <<: *app
+  init: true # Forwards stop signals, so `docker compose stop` is immediate.
+  restart: on-failure:10 # Workers stop on unexpected errors; restarting is the recovery.
+  depends_on:
+    api: { condition: service_healthy } # The API applies migrations first.
+    redpanda: { condition: service_healthy }
+
 services:
   api:
-    build: .
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql://relay:relay@postgres:5432/relay
-      REDIS_URL: redis://redis:6379/0
-      KAFKA_BOOTSTRAP: redpanda:9092
+    <<: *app
     ports: ["8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      retries: 10
+
+  publisher:
+    <<: *worker
+    command: ["python", "-m", "app.workers.publisher"]
+
+  dispatcher:
+    <<: *worker
+    command: ["python", "-m", "app.workers.dispatcher"]
+
+  delivery:
+    <<: *worker
+    command: ["python", "-m", "app.workers.delivery"]
 
   postgres:
     image: postgres:16-alpine
@@ -33,7 +60,7 @@ services:
       interval: 5s
       retries: 10
 
-  # Kafka-compatible log. Used from step 1, weekend 2 (outbox publisher and workers).
+  # Kafka-compatible log between the outbox publisher and the delivery workers.
   redpanda:
     image: redpandadata/redpanda:latest
     command:
@@ -41,6 +68,10 @@ services:
       - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
       - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
     ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=redpanda:9092"]
+      interval: 5s
+      retries: 20
 
 volumes:
   pgdata:

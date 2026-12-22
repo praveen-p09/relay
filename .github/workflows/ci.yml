@@ -22,11 +22,18 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgresql://relay:relay@localhost:5432/relay_test
+      E2E_KAFKA_BOOTSTRAP: localhost:19092
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --frozen
       - name: Lint
         run: uv run ruff check . && uv run ruff format --check .
+      - name: Start Redpanda
+        run: >-
+          docker run -d -p 19092:19092 redpandadata/redpanda:latest
+          redpanda start --mode dev-container --smp 1 --memory 1G
+          --kafka-addr external://0.0.0.0:19092
+          --advertise-kafka-addr external://localhost:19092
       - name: Test
         run: uv run pytest -q
