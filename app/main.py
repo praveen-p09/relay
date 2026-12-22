@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 
-from app.api import notifications, tenants
+from app.api import devices, notifications, tenants
 from app.config import get_settings
 from app.db import create_pool
 
@@ -27,6 +27,7 @@ app = FastAPI(
 )
 app.include_router(tenants.router)
 app.include_router(notifications.router)
+app.include_router(devices.router)
 
 
 @app.get("/healthz", tags=["ops"])

@@ -7,20 +7,21 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException, Response, status
 
 from app.deps import Pool, TenantId
+from app.outbox import enqueue
 from app.schemas import NotificationCreate, NotificationOut
 
 router = APIRouter(prefix="/v1/notifications", tags=["notifications"])
 
 COLUMNS = (
-    "id, channel, recipient, subject, body, priority, send_at, status, metadata, "
-    "created_at, updated_at"
+    "id, channel, recipient, subject, body, parse_mode, priority, send_at, status, attempts, "
+    "error_code, sent_at, metadata, created_at, updated_at"
 )
 
 INSERT_NOTIFICATION = f"""
 INSERT INTO notifications
     (id, tenant_id, idempotency_key, request_hash, channel, recipient, subject, body,
-     priority, send_at, metadata)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     priority, send_at, metadata, parse_mode, next_attempt_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 ON CONFLICT ON CONSTRAINT notifications_idempotency_uq DO NOTHING
 RETURNING {COLUMNS}
 """
@@ -29,8 +30,6 @@ SELECT_BY_KEY = f"""
 SELECT {COLUMNS}, request_hash FROM notifications
 WHERE tenant_id = $1 AND idempotency_key = $2
 """
-
-INSERT_OUTBOX = "INSERT INTO outbox (topic, msg_key, payload) VALUES ($1, $2, $3)"
 
 
 def request_fingerprint(body: NotificationCreate) -> bytes:
@@ -58,11 +57,15 @@ async def create_notification(
 
     The notification row and its outbox event are written in ONE transaction, so an
     accepted notification can never be lost between the database and the queue.
+    A future send gets no outbox event yet: Kafka cannot delay messages, so it waits in
+    Postgres until the dispatcher queues it.
     Concurrent requests with the same Idempotency-Key are serialized by the unique
     constraint: exactly one inserts, the others read the winner's row.
     """
     fingerprint = request_fingerprint(body)
-    send_at = body.send_at or datetime.now(UTC)
+    now = datetime.now(UTC)
+    send_at = body.send_at or now
+    is_scheduled = send_at > now
 
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
@@ -78,19 +81,12 @@ async def create_notification(
             body.priority.value,
             send_at,
             body.metadata,
+            body.parse_mode,
+            send_at if is_scheduled else None,
         )
         if row is not None:
-            await conn.execute(
-                INSERT_OUTBOX,
-                f"notifications.{body.priority.value}",
-                body.recipient,  # Partition key: keeps one recipient's messages in order.
-                {
-                    "notification_id": str(row["id"]),
-                    "tenant_id": str(tenant_id),
-                    "channel": body.channel.value,
-                    "send_at": send_at.isoformat(),
-                },
-            )
+            if not is_scheduled:
+                await enqueue(conn, [row["id"]])
             return NotificationOut(**dict(row))
 
     # Conflict: this key was already used by this tenant. Read the existing row.
